@@ -19,8 +19,6 @@
  */
 
 #include "MAX30105.h"
-#include "heartRate.h"
-#include "spo2_algorithm.h"
 #include "web_dashboard.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -33,18 +31,12 @@
 #define PIN_I2C_SDA 21
 #define PIN_I2C_SCL 22
 #define PIN_LM35 34
-#define PIN_BUZZER 5
+#define PIN_BUZZER 13
 #define PIN_MAX_INT 19
 
 // ── Tuning knobs ─────────────────────────────────────────────────────────────
-// Reducing BUF_LEN from 100→50 halves the minimum SpO2 latency (~2 s at 100 Hz)
-static const int BUF_LEN = 50;
-// How many new samples to collect before re-running SpO2 algorithm
-static const int SLIDE_NEW = 20; // was 25 out of 100; keeps ratio ~same
 // IR threshold below which we consider no finger present
-static const uint32_t FINGER_THRESH = 50000;
-// HR reading expires if no beat detected within this many ms
-static const uint32_t HR_EXPIRY_MS = 3000;
+static const uint32_t FINGER_THRESH = 30000;
 
 // ── Rolling average
 // ───────────────────────────────────────────────────────────
@@ -172,8 +164,6 @@ static TaskHandle_t TempTaskHandle = NULL;
 
 // ── Smoothing queues
 // ──────────────────────────────────────────────────────────
-static RollingAverage<int32_t, 20> hrQueue;
-static RollingAverage<int32_t, 20> spo2Queue;
 static RollingAverage<float, 20> tempQueue;
 
 // ── ISR
@@ -186,257 +176,116 @@ void IRAM_ATTR max30102_isr() {
     portYIELD_FROM_ISR();
 }
 
-// ── Beat detector
-// ─────────────────────────────────────────────────────────────
-//
-// Pipeline: HP filter → squarer → LP smoother → sqrt → adaptive threshold →
-// peak detect
-//
-// Why the previous decaying-max approach kept failing:
-//   runningMax chases the largest peak seen and then slowly decays. When the
-//   signal is strong the threshold starts too high (early beats skipped), then
-//   as it decays it drops below the diastolic rebound lobe and triggers on that
-//   too. The result is the alternating ~40 BPM / ~83 BPM pattern in the logs.
-//
-// The fix — RMS envelope:
-//   Instead of tracking the peak, we compute a true RMS of the AC signal:
-//     rms[n] = sqrt(lpf(hpOut^2))
-//   where lpf is a one-pole IIR with α = 1/256 (τ ≈ 2.56 s at 100 Hz).
-//   The RMS tracks signal power, not the single largest sample, so it is:
-//     • Stable: a brief strong transient doesn't inflate it for seconds
-//     • Symmetric: the negative diastolic lobe contributes equally to RMS as
-//       the positive systolic peak, so the threshold doesn't preferentially
-//       reject one polarity
-//     • Self-calibrating: automatically right-sizes for weak or strong fingers
-//
-// Threshold = RMS * THRESH_K (tuned to 2.0 = ~1.4× peak for a sine wave).
-// This sits above the diastolic rebound (which is < RMS level on average)
-// and below the systolic peak (which is ~√2 × RMS for a sine-like waveform).
-//
-// Refractory period of 350 ms suppresses any secondary peak that slips through.
-//
-struct BeatDetector {
-  static constexpr uint32_t REFRACTORY_MS = 350;
-  // RMS LP filter coefficient. α=1/256 → τ = 256 samples = 2.56 s @ 100 Hz.
-  // Fast enough to track a freshly-placed finger, slow enough to ignore
-  // transients.
-  static constexpr float LP_ALPHA = 1.0f / 256.0f;
-  // Threshold multiplier relative to RMS. 2.0 ≈ √2 × √2 for a pure sine,
-  // meaning the threshold sits just below the systolic peak amplitude.
-  static constexpr float THRESH_K = 2.0f;
-  // Minimum RMS (in HP-filter counts) to consider signal valid.
-  // Below this the finger is absent or completely still.
-  static constexpr float MIN_RMS = 30.0f;
-
-  // HP filter
-  float hpPrev = 0;
-  float irPrev = 0;
-
-  // RMS estimator: IIR low-pass of hpOut^2, then sqrt
-  float lpPow = 0; // running E[hp^2]
-
-  // Peak detector
-  float hpLast = 0;
-  bool rising = false;
-  bool inRefrac = false;
-
-  // Timing
-  uint32_t lastBeat = 0;
-  uint32_t lastValidBeat = 0;
-
-  // Debug
-  uint32_t sampleCnt = 0;
-
-  void reset() {
-    hpPrev = 0;
-    irPrev = 0;
-    lpPow = 0;
-    hpLast = 0;
-    rising = false;
-    inRefrac = false;
-    lastBeat = 0;
-    lastValidBeat = 0;
-    sampleCnt = 0;
-  }
-
-  float processSample(uint32_t irVal) {
-    sampleCnt++;
-    if (irVal < FINGER_THRESH) {
-      reset();
-      return 0;
-    }
-
-    // ── 1. High-pass IIR, fc ≈ 0.4 Hz @ 100 Hz ──────────────────────────────
-    float hp = (float)irVal - irPrev + 0.995f * hpPrev;
-    irPrev = (float)irVal;
-    hpPrev = hp;
-
-    // ── 2. RMS envelope via IIR low-pass of hp^2 then sqrt ───────────────────
-    lpPow += LP_ALPHA * (hp * hp - lpPow);
-    float rms = sqrtf(lpPow);
-
-    // ── 3. Adaptive threshold
-    // ─────────────────────────────────────────────────
-    float threshold = rms * THRESH_K;
-
-    // ── 4. Refractory period
-    // ──────────────────────────────────────────────────
-    uint32_t now = millis();
-    if (inRefrac && (now - lastBeat) >= REFRACTORY_MS)
-      inRefrac = false;
-
-    // ── 5. Local positive-peak detection ─────────────────────────────────────
-    bool nowRising = (hp > hpLast);
-    float bpm = 0;
-
-    if (rms >= MIN_RMS && !inRefrac && !nowRising && rising &&
-        hpLast > threshold) {
-      uint32_t delta = now - lastBeat;
-      if (lastBeat > 0 && delta > 300 && delta < 2000) {
-        bpm = 60000.0f / (float)delta;
-        lastValidBeat = now;
-        inRefrac = true;
-        Serial.printf("[BD] BEAT  delta=%ums  bpm=%.1f  peak=%.0f  rms=%.0f  "
-                      "thresh=%.0f\n",
-                      delta, bpm, hpLast, rms, threshold);
-      } else if (lastBeat > 0) {
-        Serial.printf("[BD] skip  delta=%ums  peak=%.0f  thresh=%.0f\n", delta,
-                      hpLast, threshold);
-      }
-      if (lastBeat == 0 || delta > 300)
-        lastBeat = now;
-    }
-
-    // ── 6. Periodic signal health
-    // ─────────────────────────────────────────────
-    if (sampleCnt % 100 == 0) {
-      Serial.printf("[BD] IR=%u  hp=%.0f  rms=%.0f  thresh=%.0f  refrac=%d\n",
-                    irVal, hp, rms, threshold, inRefrac);
-    }
-
-    hpLast = hp;
-    rising = nowRising;
-    return bpm;
-  }
-
-  bool isStale() const {
-    return lastValidBeat > 0 && (millis() - lastValidBeat > HR_EXPIRY_MS);
-  }
-};
-
 // ── Sensor task (Core 0)
 // ──────────────────────────────────────────────────────
 void sensorTask(void *) {
-  uint32_t irBuf[BUF_LEN]{};
-  uint32_t redBuf[BUF_LEN]{};
-
-  BeatDetector bd;
-
-  // Finger-presence hysteresis: require N consecutive above/below threshold
-  // before toggling state, to prevent SpO2/HR flickering on brief IR dips.
-  static const int FINGER_HYST = 5;
-  int fingerAboveCnt = 0;
-  int fingerBelowCnt = 0;
-  bool fingerPresent = false;
-
-  // ── Helper: collect exactly `n` samples into buf starting at offset `off` ──
-  auto collectSamples = [&](int off, int n) {
-    int got = 0;
-    while (got < n) {
-      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
-      particleSensor.check();
-      while (particleSensor.available() && got < n) {
-        uint32_t ir = particleSensor.getIR();
-        uint32_t red = particleSensor.getRed();
-        particleSensor.nextSample();
-
-        irBuf[off + got] = ir;
-        redBuf[off + got] = red;
-        got++;
-
-        // Update finger hysteresis counters on every sample
-        if (ir >= FINGER_THRESH) {
-          fingerAboveCnt = min(fingerAboveCnt + 1, FINGER_HYST);
-          fingerBelowCnt = 0;
-        } else {
-          fingerBelowCnt = min(fingerBelowCnt + 1, FINGER_HYST);
-          fingerAboveCnt = 0;
-        }
-        if (fingerAboveCnt >= FINGER_HYST)
-          fingerPresent = true;
-        if (fingerBelowCnt >= FINGER_HYST)
-          fingerPresent = false;
-
-        // Beat detection runs on every sample
-        float bpm = bd.processSample(ir);
-        if (bpm > 0) {
-          hrQueue.add((int32_t)bpm);
-          xSemaphoreTake(vitalsMutex, portMAX_DELAY);
-          g_hr = hrQueue.getAverage();
-          g_hrValid = true;
-          xSemaphoreGive(vitalsMutex);
-        }
-      }
-    }
-  };
-
   if (!max30102_ok) {
     while (true)
       vTaskDelay(pdMS_TO_TICKS(1000));
   }
 
-  // ── Initial buffer fill ───────────────────────────────────────────────────
-  collectSamples(0, BUF_LEN);
+  // Use only requested HR and SpO2 logic.
+  long lastPeakTime = 0;
+  int rawHR = 0;
+  int stableHR = 0;
+  int hrBuffer[5] = {0};
+  int hrIndex = 0;
 
-  // ── Main loop ─────────────────────────────────────────────────────────────
+  float stableSpO2 = 0.0f;
+
+  long prevIR = 0;
+  bool rising = false;
+
+  unsigned long lastPrint = 0;
+
   while (true) {
-    if (!fingerPresent) {
-      // Finger absent: clear everything and wait
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+    particleSensor.check();
+
+    while (particleSensor.available()) {
+      long ir = (long)particleSensor.getIR();
+      long red = (long)particleSensor.getRed();
+      particleSensor.nextSample();
+
+      if (ir < (long)FINGER_THRESH) {
+        stableHR = 0;
+        stableSpO2 = 0.0f;
+        rawHR = 0;
+        prevIR = 0;
+        rising = false;
+        lastPeakTime = 0;
+        for (int i = 0; i < 5; i++)
+          hrBuffer[i] = 0;
+        hrIndex = 0;
+
+        xSemaphoreTake(vitalsMutex, portMAX_DELAY);
+        g_hr = 0;
+        g_hrValid = false;
+        g_spo2 = 0;
+        g_spo2Valid = false;
+        xSemaphoreGive(vitalsMutex);
+        continue;
+      }
+
+      if (ir > prevIR && !rising) {
+        rising = true;
+      }
+
+      if (ir < prevIR && rising) {
+        rising = false;
+
+        long now = (long)millis();
+        long delta = now - lastPeakTime;
+
+        if (delta > 300 && delta < 1200) {
+          rawHR = (int)(60000 / delta);
+
+          if (rawHR > 50 && rawHR < 120) {
+            hrBuffer[hrIndex] = rawHR;
+            hrIndex = (hrIndex + 1) % 5;
+
+            int sum = 0;
+            for (int i = 0; i < 5; i++)
+              sum += hrBuffer[i];
+
+            stableHR = sum / 5;
+          }
+        }
+
+        lastPeakTime = now;
+      }
+
+      prevIR = ir;
+
+      float ratio = (float)red / (float)ir;
+      float spo2 = 106.0f - 10.0f * ratio;
+
+      if (spo2 >= 90.0f && spo2 <= 100.0f) {
+        stableSpO2 = spo2;
+      }
+
       xSemaphoreTake(vitalsMutex, portMAX_DELAY);
-      g_hr = 0;
-      g_hrValid = false;
-      g_spo2 = 0;
-      g_spo2Valid = false;
+      g_hr = stableHR;
+      g_hrValid = (stableHR > 0);
+      g_spo2 = (int32_t)(stableSpO2 + 0.5f);
+      g_spo2Valid = (stableSpO2 >= 90.0f && stableSpO2 <= 100.0f);
       xSemaphoreGive(vitalsMutex);
-      hrQueue.clear();
-      spo2Queue.clear();
-      bd.reset();
-      // Don't run SpO2 algorithm on invalid data; just collect more samples
-      int keep = BUF_LEN - SLIDE_NEW;
-      memmove(irBuf, irBuf + SLIDE_NEW, keep * sizeof(uint32_t));
-      memmove(redBuf, redBuf + SLIDE_NEW, keep * sizeof(uint32_t));
-      collectSamples(keep, SLIDE_NEW);
-      continue;
-    }
 
-    // ── Run SpO2 algorithm ────────────────────────────────────────────────
-    int32_t spo2 = 0, heartRate = 0;
-    int8_t validSpo2 = 0, validHR = 0;
-    maxim_heart_rate_and_oxygen_saturation(irBuf, BUF_LEN, redBuf, &spo2,
-                                           &validSpo2, &heartRate, &validHR);
+      if (millis() - lastPrint > 3000) {
+        lastPrint = millis();
 
-    xSemaphoreTake(vitalsMutex, portMAX_DELAY);
-    // Only UPDATE SpO2 when algorithm says it's valid.
-    // Do NOT clear it when algorithm returns invalid — keep the last good
-    // value. g_spo2Valid is only cleared when the finger is removed (above).
-    if (validSpo2 && spo2 >= 70 && spo2 <= 100) {
-      spo2Queue.add(spo2);
-      g_spo2 = spo2Queue.getAverage();
-      g_spo2Valid = true;
+        Serial.println("---------------");
+        Serial.print("IR   : ");
+        Serial.println(ir);
+        Serial.print("RED  : ");
+        Serial.println(red);
+        Serial.print("HR   : ");
+        Serial.println(stableHR);
+        Serial.print("SpO2 : ");
+        Serial.println(stableSpO2);
+        Serial.println("---------------\n");
+      }
     }
-    // HR expiry check
-    if (bd.isStale()) {
-      g_hrValid = false;
-      g_hr = 0;
-      hrQueue.clear();
-    }
-    xSemaphoreGive(vitalsMutex);
-
-    // Slide buffer and collect fresh samples
-    int keep = BUF_LEN - SLIDE_NEW;
-    memmove(irBuf, irBuf + SLIDE_NEW, keep * sizeof(uint32_t));
-    memmove(redBuf, redBuf + SLIDE_NEW, keep * sizeof(uint32_t));
-    collectSamples(keep, SLIDE_NEW);
   }
 }
 
