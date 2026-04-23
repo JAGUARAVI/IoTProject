@@ -123,7 +123,8 @@ const char index_html[] PROGMEM = R"rawliteral(
             font-size: 0.875rem;
         }
 
-        input[type="number"] {
+        input[type="number"],
+        input[type="text"] {
             width: 100%;
             padding: 0.75rem;
             border-radius: 0.5rem;
@@ -261,7 +262,11 @@ const char index_html[] PROGMEM = R"rawliteral(
                 <div class="dashboard" style="margin-bottom: 1rem;">
                     <div class="form-group">
                         <label>Max Heart Rate (BPM)</label>
-                        <input type="number" id="thr-hr" value="100">
+                        <input type="number" id="thr-hr-max" value="120">
+                    </div>
+                    <div class="form-group">
+                        <label>Min Heart Rate (BPM)</label>
+                        <input type="number" id="thr-hr-min" value="50">
                     </div>
                     <div class="form-group">
                         <label>Min SpO2 (%)</label>
@@ -269,9 +274,22 @@ const char index_html[] PROGMEM = R"rawliteral(
                     </div>
                     <div class="form-group">
                         <label>Max Temperature (°C)</label>
-                        <input type="number" id="thr-temp" value="38.0" step="0.1">
+                        <input type="number" id="thr-temp-max" value="38.0" step="0.1">
+                    </div>
+                    <div class="form-group">
+                        <label>Min Temperature (°C)</label>
+                        <input type="number" id="thr-temp-min" value="35.0" step="0.1">
+                    </div>
+                    <div class="form-group">
+                        <label>Hub Update Interval (ms)</label>
+                        <input type="number" id="hub-interval" value="5000" min="1000" step="500">
                     </div>
                 </div>
+            </div>
+
+            <div class="form-group">
+                <label>Hub Server URL</label>
+                <input type="text" id="hub-url" value="http://192.168.1.100:5000" placeholder="http://192.168.1.100:5000">
             </div>
 
             <button onclick="saveConfig()">Save Configuration</button>
@@ -297,9 +315,12 @@ const char index_html[] PROGMEM = R"rawliteral(
                 document.getElementById('alert-banner').style.display = hasAnomaly ? 'block' : 'none';
 
                 if(data.auto_thresh) {
-                    document.getElementById('thr-hr').value = data.thresholds.hr;
-                    document.getElementById('thr-spo2').value = data.thresholds.spo2;
-                    document.getElementById('thr-temp').value = data.thresholds.temp;
+                    document.getElementById('thr-hr-max').value = data.thresholds.max_hr;
+                    document.getElementById('thr-hr-min').value = data.thresholds.min_hr;
+                    document.getElementById('thr-spo2').value = data.thresholds.min_spo2;
+                    document.getElementById('thr-temp-max').value = data.thresholds.max_temp;
+                    document.getElementById('thr-temp-min').value = data.thresholds.min_temp;
+                    document.getElementById('hub-interval').value = data.hub_update_interval_ms || 5000;
                 }
             } catch(e) {
                 console.error("Failed to fetch vitals", e);
@@ -324,9 +345,13 @@ const char index_html[] PROGMEM = R"rawliteral(
                 const data = await res.json();
                 
                 document.getElementById('auto-threshold').checked = data.auto_thresh;
-                document.getElementById('thr-hr').value = data.thresholds.hr;
-                document.getElementById('thr-spo2').value = data.thresholds.spo2;
-                document.getElementById('thr-temp').value = data.thresholds.temp;
+                document.getElementById('thr-hr-max').value = data.thresholds.max_hr;
+                document.getElementById('thr-hr-min').value = data.thresholds.min_hr;
+                document.getElementById('thr-spo2').value = data.thresholds.min_spo2;
+                document.getElementById('thr-temp-max').value = data.thresholds.max_temp;
+                document.getElementById('thr-temp-min').value = data.thresholds.min_temp;
+                document.getElementById('hub-url').value = data.hub_url || 'http://192.168.1.100:5000';
+                document.getElementById('hub-interval').value = data.hub_update_interval_ms || 5000;
                 toggleManualConfig();
             } catch(e) {
                 console.error("Failed to fetch config", e);
@@ -345,10 +370,14 @@ const char index_html[] PROGMEM = R"rawliteral(
             const data = {
                 auto_thresh: document.getElementById('auto-threshold').checked,
                 thresholds: {
-                    hr: parseInt(document.getElementById('thr-hr').value),
-                    spo2: parseInt(document.getElementById('thr-spo2').value),
-                    temp: parseFloat(document.getElementById('thr-temp').value)
-                }
+                    max_hr: parseInt(document.getElementById('thr-hr-max').value),
+                    min_hr: parseInt(document.getElementById('thr-hr-min').value),
+                    min_spo2: parseInt(document.getElementById('thr-spo2').value),
+                    max_temp: parseFloat(document.getElementById('thr-temp-max').value),
+                    min_temp: parseFloat(document.getElementById('thr-temp-min').value)
+                },
+                hub_update_interval_ms: parseInt(document.getElementById('hub-interval').value),
+                hub_url: document.getElementById('hub-url').value.trim()
             };
 
             try {

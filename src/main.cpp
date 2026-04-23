@@ -22,6 +22,7 @@
 #include "web_dashboard.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -68,18 +69,39 @@ public:
 struct Config {
   bool autoThresh;
   int maxHR;
+  int minHR;
   int minSpO2;
   float maxTemp;
+  float minTemp;
+  uint32_t hubUpdateIntervalMs;
+  String hubUrl;
 };
-static Config systemConfig = {false, 120, 95, 37.5f};
+static Config systemConfig = {false, 120, 50, 95, 37.5f, 35.0f, 5000,
+                              "http://192.168.1.100:5000"};
 static Preferences prefs;
+
+static String g_deviceId;
+static bool g_registeredWithHub = false;
+
+static String normalizeHubUrl(const String &url) {
+  String out = url;
+  out.trim();
+  while (out.endsWith("/")) {
+    out.remove(out.length() - 1);
+  }
+  return out;
+}
 
 void saveConfig() {
   prefs.begin("config", false);
   prefs.putBool("auto", systemConfig.autoThresh);
   prefs.putInt("hr", systemConfig.maxHR);
+  prefs.putInt("min_hr", systemConfig.minHR);
   prefs.putInt("spo2", systemConfig.minSpO2);
   prefs.putFloat("temp", systemConfig.maxTemp);
+  prefs.putFloat("min_temp", systemConfig.minTemp);
+  prefs.putUInt("hub_interval", systemConfig.hubUpdateIntervalMs);
+  prefs.putString("hub_url", systemConfig.hubUrl);
   prefs.end();
 }
 
@@ -87,8 +109,15 @@ void loadConfig() {
   prefs.begin("config", false);
   systemConfig.autoThresh = prefs.getBool("auto", false);
   systemConfig.maxHR = prefs.getInt("hr", 120);
+  systemConfig.minHR = prefs.getInt("min_hr", 50);
   systemConfig.minSpO2 = prefs.getInt("spo2", 95);
   systemConfig.maxTemp = prefs.getFloat("temp", 37.5f);
+  systemConfig.minTemp = prefs.getFloat("min_temp", 35.0f);
+  systemConfig.hubUpdateIntervalMs = prefs.getUInt("hub_interval", 5000);
+  if (systemConfig.hubUpdateIntervalMs < 1000)
+    systemConfig.hubUpdateIntervalMs = 1000;
+  systemConfig.hubUrl = normalizeHubUrl(
+      prefs.getString("hub_url", "http://192.168.1.100:5000"));
   prefs.end();
 }
 
@@ -144,8 +173,10 @@ void computeAutoThresholds() {
   float tempAvg = (float)tempSum / trendCnt;
 
   systemConfig.maxHR = (int)(hrAvg + 25);
+  systemConfig.minHR = max(40, (int)(hrAvg - 25));
   systemConfig.minSpO2 = max(90, (int)(spo2Avg - 5));
   systemConfig.maxTemp = tempAvg + 1.0f;
+  systemConfig.minTemp = max(34.0f, tempAvg - 1.0f);
 }
 
 // ── Hardware
@@ -156,6 +187,83 @@ static WebServer server(80);
 
 static const char *ssid = "PatientMonitorAP";
 static const char *password = "password123";
+
+void pushTelemetryToHub(const Vitals &v, bool hrAnomaly, bool spo2Anomaly,
+                        bool tempAnomaly, bool alarmActive) {
+  if (systemConfig.hubUrl.length() == 0 || g_deviceId.length() == 0) {
+    return;
+  }
+
+  if (!g_registeredWithHub) {
+    const String regEndpoint = systemConfig.hubUrl + "/api/devices";
+    StaticJsonDocument<192> regDoc;
+    regDoc["device_id"] = g_deviceId;
+    regDoc["name"] = "Patient Sensor Node";
+    regDoc["firmware_version"] = "esp32-v1";
+
+    String regPayload;
+    serializeJson(regDoc, regPayload);
+
+    HTTPClient regHttp;
+    regHttp.setTimeout(2000);
+    regHttp.begin(regEndpoint);
+    regHttp.addHeader("Content-Type", "application/json");
+    int regCode = regHttp.POST(regPayload);
+    regHttp.end();
+
+    if (regCode < 200 || regCode >= 300) {
+      Serial.printf("Hub register failed (%s): %d\n", regEndpoint.c_str(),
+                    regCode);
+      return;
+    }
+    g_registeredWithHub = true;
+  }
+
+  const String endpoint =
+      systemConfig.hubUrl + "/api/telemetry/" + g_deviceId;
+
+  StaticJsonDocument<384> doc;
+  doc["timestamp"] = (uint32_t)(millis() / 1000UL);
+  doc["heart_rate"] = v.hrValid ? v.hr : 0;
+  doc["spo2"] = v.spo2Valid ? v.spo2 : 0;
+  doc["temperature_c"] = v.temp;
+  doc["sensor_contact"] = (v.hrValid || v.spo2Valid) ? 1 : 0;
+
+  JsonObject thresholds = doc.createNestedObject("thresholds");
+  thresholds["max_hr"] = systemConfig.maxHR;
+  thresholds["min_hr"] = systemConfig.minHR;
+  thresholds["min_spo2"] = systemConfig.minSpO2;
+  thresholds["max_temp"] = systemConfig.maxTemp;
+  thresholds["min_temp"] = systemConfig.minTemp;
+
+  int flags = 0;
+  if (v.hrValid && v.hr > systemConfig.maxHR)
+    flags |= 1;
+  if (v.hrValid && v.hr < systemConfig.minHR)
+    flags |= 2;
+  if (v.spo2Valid && v.spo2 < systemConfig.minSpO2)
+    flags |= 4;
+  if (v.temp > systemConfig.maxTemp)
+    flags |= 8;
+  if (v.temp < systemConfig.minTemp)
+    flags |= 16;
+  doc["anomaly_flags"] = flags;
+  doc["anomaly_severity"] = (hrAnomaly || spo2Anomaly || tempAnomaly) ? 2 : 0;
+  doc["buzzer_active"] = alarmActive ? 1 : 0;
+
+  String payload;
+  serializeJson(doc, payload);
+
+  HTTPClient http;
+  http.setTimeout(2000);
+  http.begin(endpoint);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST(payload);
+  if (code <= 0) {
+    Serial.printf("Hub push failed (%s): %d\n", endpoint.c_str(), code);
+  }
+  http.end();
+}
 
 // ── FreeRTOS
 // ──────────────────────────────────────────────────────────────────
@@ -345,9 +453,11 @@ void setupWebServer() {
     doc["spo2_valid"] = v.spo2Valid;
     doc["temp"] = serialized(String(v.temp, 2));
 
-    bool hrAnomaly = (v.hrValid && v.hr > systemConfig.maxHR);
+    bool hrAnomaly =
+      (v.hrValid && (v.hr > systemConfig.maxHR || v.hr < systemConfig.minHR));
     bool spo2Anomaly = (v.spo2Valid && v.spo2 < systemConfig.minSpO2);
-    bool tempAnomaly = (v.temp > systemConfig.maxTemp);
+    bool tempAnomaly =
+      (v.temp > systemConfig.maxTemp || v.temp < systemConfig.minTemp);
 
     JsonObject anomalies = doc.createNestedObject("anomalies");
     anomalies["hr"] = hrAnomaly;
@@ -356,9 +466,11 @@ void setupWebServer() {
 
     doc["auto_thresh"] = systemConfig.autoThresh;
     JsonObject t = doc.createNestedObject("thresholds");
-    t["hr"] = systemConfig.maxHR;
-    t["spo2"] = systemConfig.minSpO2;
-    t["temp"] = systemConfig.maxTemp;
+    t["max_hr"] = systemConfig.maxHR;
+    t["min_hr"] = systemConfig.minHR;
+    t["min_spo2"] = systemConfig.minSpO2;
+    t["max_temp"] = systemConfig.maxTemp;
+    t["min_temp"] = systemConfig.minTemp;
 
     String res;
     serializeJson(doc, res);
@@ -367,12 +479,16 @@ void setupWebServer() {
 
   // GET /api/config
   server.on("/api/config", HTTP_GET, []() {
-    StaticJsonDocument<256> doc;
+    StaticJsonDocument<384> doc;
     doc["auto_thresh"] = systemConfig.autoThresh;
+    doc["hub_url"] = systemConfig.hubUrl;
+    doc["hub_update_interval_ms"] = systemConfig.hubUpdateIntervalMs;
     JsonObject t = doc.createNestedObject("thresholds");
-    t["hr"] = systemConfig.maxHR;
-    t["spo2"] = systemConfig.minSpO2;
-    t["temp"] = systemConfig.maxTemp;
+    t["max_hr"] = systemConfig.maxHR;
+    t["min_hr"] = systemConfig.minHR;
+    t["min_spo2"] = systemConfig.minSpO2;
+    t["max_temp"] = systemConfig.maxTemp;
+    t["min_temp"] = systemConfig.minTemp;
     String res;
     serializeJson(doc, res);
     server.send(200, "application/json", res);
@@ -384,18 +500,50 @@ void setupWebServer() {
       server.send(400, "text/plain", "Body not received");
       return;
     }
-    StaticJsonDocument<256> doc;
+    StaticJsonDocument<384> doc;
     if (deserializeJson(doc, server.arg("plain"))) {
       server.send(400, "text/plain", "Invalid JSON");
       return;
     }
     systemConfig.autoThresh = doc["auto_thresh"] | systemConfig.autoThresh;
-    if (doc["thresholds"]["hr"].is<int>())
+    if (doc["thresholds"]["max_hr"].is<int>())
+      systemConfig.maxHR = doc["thresholds"]["max_hr"];
+    else if (doc["thresholds"]["hr"].is<int>())
       systemConfig.maxHR = doc["thresholds"]["hr"];
-    if (doc["thresholds"]["spo2"].is<int>())
+
+    if (doc["thresholds"]["min_hr"].is<int>())
+      systemConfig.minHR = doc["thresholds"]["min_hr"];
+
+    if (doc["thresholds"]["min_spo2"].is<int>())
+      systemConfig.minSpO2 = doc["thresholds"]["min_spo2"];
+    else if (doc["thresholds"]["spo2"].is<int>())
       systemConfig.minSpO2 = doc["thresholds"]["spo2"];
-    if (doc["thresholds"]["temp"].is<float>())
+
+    if (doc["thresholds"]["max_temp"].is<float>())
+      systemConfig.maxTemp = doc["thresholds"]["max_temp"];
+    else if (doc["thresholds"]["temp"].is<float>())
       systemConfig.maxTemp = doc["thresholds"]["temp"];
+
+    if (doc["thresholds"]["min_temp"].is<float>())
+      systemConfig.minTemp = doc["thresholds"]["min_temp"];
+
+    if (doc["hub_update_interval_ms"].is<uint32_t>())
+      systemConfig.hubUpdateIntervalMs = doc["hub_update_interval_ms"];
+    else if (doc["hub_update_interval_ms"].is<int>())
+      systemConfig.hubUpdateIntervalMs = (uint32_t)doc["hub_update_interval_ms"];
+
+    if (systemConfig.hubUpdateIntervalMs < 1000)
+      systemConfig.hubUpdateIntervalMs = 1000;
+
+    if (systemConfig.minHR >= systemConfig.maxHR)
+      systemConfig.minHR = max(30, systemConfig.maxHR - 10);
+    if (systemConfig.minTemp >= systemConfig.maxTemp)
+      systemConfig.minTemp = systemConfig.maxTemp - 0.5f;
+
+    if (doc["hub_url"].is<const char *>()) {
+      systemConfig.hubUrl = normalizeHubUrl(doc["hub_url"].as<String>());
+      g_registeredWithHub = false;
+    }
     saveConfig();
     server.send(200, "text/plain", "OK");
   });
@@ -457,6 +605,12 @@ void setup() {
   Serial.print("AP IP: ");
   Serial.println(WiFi.softAPIP());
 
+  String mac = WiFi.softAPmacAddress();
+  mac.replace(":", "");
+  mac.toLowerCase();
+  g_deviceId = "esp32-" + mac;
+  Serial.printf("Device ID: %s\n", g_deviceId.c_str());
+
   // Quick double-beep self-test
   for (int i = 0; i < 2; i++) {
     digitalWrite(PIN_BUZZER, LOW);
@@ -494,6 +648,7 @@ void setup() {
 
 // ── loop() — runs on Core 1 alongside WiFi ───────────────────────────────────
 static unsigned long lastTick = 0;
+static unsigned long lastHubPushMs = 0;
 
 void loop() {
   server.handleClient();
@@ -503,9 +658,11 @@ void loop() {
   // Buzzer update runs every loop iteration for accurate timing
   {
     Vitals v = readVitals();
-    bool hrAnomaly = (v.hrValid && v.hr > systemConfig.maxHR);
+    bool hrAnomaly =
+        (v.hrValid && (v.hr > systemConfig.maxHR || v.hr < systemConfig.minHR));
     bool spo2Anomaly = (v.spo2Valid && v.spo2 < systemConfig.minSpO2);
-    bool tempAnomaly = (v.temp > systemConfig.maxTemp);
+    bool tempAnomaly =
+        (v.temp > systemConfig.maxTemp || v.temp < systemConfig.minTemp);
     updateBuzzer(hrAnomaly || spo2Anomaly || tempAnomaly, now);
   }
 
@@ -515,9 +672,11 @@ void loop() {
 
     Vitals v = readVitals();
 
-    bool hrAnomaly = (v.hrValid && v.hr > systemConfig.maxHR);
+    bool hrAnomaly =
+      (v.hrValid && (v.hr > systemConfig.maxHR || v.hr < systemConfig.minHR));
     bool spo2Anomaly = (v.spo2Valid && v.spo2 < systemConfig.minSpO2);
-    bool tempAnomaly = (v.temp > systemConfig.maxTemp);
+    bool tempAnomaly =
+      (v.temp > systemConfig.maxTemp || v.temp < systemConfig.minTemp);
 
     Serial.printf("HR: %d (%s)  SpO2: %d (%s)  Temp: %.2f°C  |  Alarm: HR=%d "
                   "SpO2=%d Temp=%d\n",
@@ -553,5 +712,16 @@ void loop() {
         computeAutoThresholds();
       }
     }
+  }
+
+  if (now - lastHubPushMs >= systemConfig.hubUpdateIntervalMs) {
+    lastHubPushMs = now;
+    Vitals v = readVitals();
+    bool hrAnomaly =
+      (v.hrValid && (v.hr > systemConfig.maxHR || v.hr < systemConfig.minHR));
+    bool spo2Anomaly = (v.spo2Valid && v.spo2 < systemConfig.minSpO2);
+    bool tempAnomaly =
+      (v.temp > systemConfig.maxTemp || v.temp < systemConfig.minTemp);
+    pushTelemetryToHub(v, hrAnomaly, spo2Anomaly, tempAnomaly, buzzerOn);
   }
 }
