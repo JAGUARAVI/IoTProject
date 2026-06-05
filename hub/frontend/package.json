@@ -14,7 +14,7 @@
     "@heroui/styles": "^3.0.1",
     "@nextui-org/react": "^2.6.11",
     "@tailwindcss/vite": "^4.2.2",
-    "axios": "^1.14.0",
+    "axios": "^1.16.0",
     "chart.js": "^4.5.1",
     "clsx": "^2.1.1",
     "date-fns": "^4.1.0",
